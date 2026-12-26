@@ -5,6 +5,7 @@ import org.asamk.signal.manager.internal.JobExecutor;
 import org.asamk.signal.manager.jobs.DownloadProfileAvatarJob;
 import org.asamk.signal.manager.storage.SignalAccount;
 import org.asamk.signal.manager.util.KeyUtils;
+import org.asamk.signal.manager.util.ProfileAvatarUrls;
 import org.signal.core.util.UuidUtil;
 import org.signal.libsignal.zkgroup.InvalidInputException;
 import org.signal.libsignal.zkgroup.profiles.ProfileKey;
@@ -39,15 +40,18 @@ public class AccountRecordProcessor extends DefaultStorageRecordProcessor<Signal
     private final SignalAccount account;
     private final Connection connection;
     private final JobExecutor jobExecutor;
+    private final ProfileAvatarUrls profileAvatarUrls;
 
     public AccountRecordProcessor(
             SignalAccount account,
             Connection connection,
-            final JobExecutor jobExecutor
+            final JobExecutor jobExecutor,
+            final ProfileAvatarUrls profileAvatarUrls
     ) throws SQLException {
         this.account = account;
         this.connection = connection;
         this.jobExecutor = jobExecutor;
+        this.profileAvatarUrls = profileAvatarUrls;
         final var selfRecipientId = account.getSelfRecipientId();
         final var recipient = account.getRecipientStore().getRecipient(connection, selfRecipientId);
         final var storageId = account.getRecipientStore().getSelfStorageId(connection);
@@ -55,7 +59,8 @@ public class AccountRecordProcessor extends DefaultStorageRecordProcessor<Signal
                 StorageSyncModels.localToRemoteRecord(connection,
                         account.getConfigurationStore(),
                         recipient,
-                        account.getUsernameLink()));
+                        account.getUsernameLink(),
+                        profileAvatarUrls));
     }
 
     @Override
@@ -111,10 +116,14 @@ public class AccountRecordProcessor extends DefaultStorageRecordProcessor<Signal
             backupsPurchaseToken = IAPSubscriptionId.Companion.from(local.backupSubscriberData);
         }
 
+        final var avatarUrl = firstNonEmpty(profileAvatarUrls.resolve(remote.avatarUrl, remote.avatarUrlPath),
+                local.avatarUrl);
+
         final var mergedBuilder = remote.newBuilder()
                 .givenName(givenName)
                 .familyName(familyName)
-                .avatarUrlPath(firstNonEmpty(remote.avatarUrlPath, local.avatarUrlPath))
+                .avatarUrl(avatarUrl)
+                .avatarUrlPath(profileAvatarUrls.toLegacyPath(avatarUrl))
                 .profileKey(firstNonEmpty(remote.profileKey, local.profileKey))
                 .noteToSelfArchived(remote.noteToSelfArchived)
                 .noteToSelfMarkedUnread(remote.noteToSelfMarkedUnread)
@@ -188,12 +197,16 @@ public class AccountRecordProcessor extends DefaultStorageRecordProcessor<Signal
                         StorageSyncModels.remoteToLocal(accountProto.phoneNumberSharingMode));
         account.getConfigurationStore().setPhoneNumberUnlisted(connection, accountProto.unlistedPhoneNumber);
 
-        account.setUsername(!accountProto.username.isEmpty() ? accountProto.username : null);
+        account.setUsername(!accountProto.username.isEmpty() ? accountProto.username : null, connection);
         if (accountProto.usernameLink != null) {
             final var usernameLink = accountProto.usernameLink;
-            account.setUsernameLink(new UsernameLinkComponents(usernameLink.entropy.toByteArray(),
-                    UuidUtil.parseOrThrow(usernameLink.serverId.toByteArray())));
-            account.getConfigurationStore().setUsernameLinkColor(connection, usernameLink.color.name());
+            final var serverId = UuidUtil.INSTANCE.parseOrNull(usernameLink.serverId.toByteArray());
+            if (serverId != null) {
+                account.setUsernameLink(new UsernameLinkComponents(usernameLink.entropy.toByteArray(), serverId));
+                account.getConfigurationStore().setUsernameLinkColor(connection, usernameLink.color.name());
+            } else {
+                logger.warn("Remote username link has a malformed server id, ignoring the username link.");
+            }
         }
 
         if (accountProto.profileKey.size() > 0) {
@@ -206,7 +219,8 @@ public class AccountRecordProcessor extends DefaultStorageRecordProcessor<Signal
             }
             if (profileKey != null) {
                 account.setProfileKey(profileKey);
-                final var avatarPath = accountProto.avatarUrlPath.isEmpty() ? null : accountProto.avatarUrlPath;
+                final var avatarUrl = profileAvatarUrls.resolve(accountProto.avatarUrl, accountProto.avatarUrlPath);
+                final var avatarPath = avatarUrl.isEmpty() ? null : profileAvatarUrls.toCdn0Path(avatarUrl);
                 jobExecutor.enqueueJob(new DownloadProfileAvatarJob(avatarPath));
             }
         }

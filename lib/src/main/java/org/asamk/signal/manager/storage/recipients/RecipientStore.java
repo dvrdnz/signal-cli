@@ -316,6 +316,14 @@ public class RecipientStore implements RecipientIdCreator, RecipientResolver, Re
         return pair.first();
     }
 
+    public RecipientId resolveSelfRecipientTrusted(Connection connection, RecipientAddress address) throws SQLException {
+        final var pair = resolveRecipientTrustedLocked(connection, address, true);
+        if (!pair.second().isEmpty()) {
+            mergeRecipients(connection, pair.first(), pair.second());
+        }
+        return pair.first();
+    }
+
     @Override
     public RecipientId resolveRecipientTrusted(SignalServiceAddress address) {
         return resolveRecipientTrusted(new RecipientAddress(address));
@@ -1339,19 +1347,35 @@ public class RecipientStore implements RecipientIdCreator, RecipientResolver, Re
             final RecipientAddress address,
             final boolean isSelf
     ) throws SQLException {
+        final Pair<RecipientId, List<RecipientId>> pair;
         if (address.hasSingleIdentifier() || (
                 !isSelf && selfAddressProvider.getSelfAddress().matches(address)
         )) {
-            return new Pair<>(resolveRecipientLocked(connection, address), List.of());
+            pair = new Pair<>(resolveRecipientLocked(connection, address), List.of());
         } else {
-            final var pair = MergeRecipientHelper.resolveRecipientTrustedLocked(new HelperStore(connection), address);
+            pair = MergeRecipientHelper.resolveRecipientTrustedLocked(new HelperStore(connection), address);
             markRegistered(connection, pair.first());
 
             for (final var toBeMergedRecipientId : pair.second()) {
                 mergeRecipientsLocked(connection, pair.first(), toBeMergedRecipientId);
             }
-            return pair;
         }
+        if (isSelf && address.username().isEmpty() && selfAddressProvider.getSelfAddress().username().isEmpty()) {
+            // Unlike for other recipients, a missing username means that there is none.
+            // The given address may be outdated, if the username was set while waiting for the database lock.
+            removeUsername(connection, pair.first());
+        }
+        return pair;
+    }
+
+    private void removeUsername(final Connection connection, final RecipientId recipientId) throws SQLException {
+        final var address = resolveRecipientAddress(connection, recipientId);
+        if (address.username().isEmpty()) {
+            return;
+        }
+        updateRecipientAddress(connection,
+                recipientId,
+                new RecipientAddress(address.aci(), address.pni(), address.number(), Optional.empty()));
     }
 
     private void mergeRecipients(

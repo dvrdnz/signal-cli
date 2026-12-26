@@ -34,7 +34,11 @@ public class SocketHandler implements AutoCloseable {
 
     public SocketHandler(final ServerSocketChannel serverChannel, final Manager m, final boolean noReceiveOnStart) {
         this.serverChannel = serverChannel;
-        this.socketHandler = channel -> getSignalJsonRpcDispatcherHandler(channel).handleConnection(m);
+        this.socketHandler = channel -> {
+            try (final var _ = m.addClosedListener(() -> IOUtils.closeChannel(channel))) {
+                getSignalJsonRpcDispatcherHandler(channel).handleConnection(m);
+            }
+        };
         this.noReceiveOnStart = noReceiveOnStart;
     }
 
